@@ -463,7 +463,7 @@ static bool write_video_h264(int fd, const uint8_t *data, int size,
         uint32_t nal=0;
         for(uint32_t i=0;i<g_h264.nalLengthBytes;i++) nal=(nal<<8)|data[pos+i];
         pos+=g_h264.nalLengthBytes;
-        if(pos+nal>(uint32_t)size) break;
+        if(nal==0 || pos+nal>(uint32_t)size) break;
         iov[ic].iov_base=(void*)sc;      iov[ic++].iov_len=4;
         iov[ic].iov_base=(void*)(data+pos);iov[ic++].iov_len=nal;
         pos+=nal;
@@ -547,6 +547,7 @@ static void h265_prepare_codec_data(const uint8_t *extra, int extra_size)
     for(int a=0;a<num_arrays&&pos<extra_size;a++){
         if(pos+3>extra_size) break;
         pos++;
+        if(pos+2>extra_size) break;
         int num_nalus=(extra[pos]<<8)|extra[pos+1]; pos+=2;
         for(int n=0;n<num_nalus&&pos<extra_size;n++){
             if(pos+2>extra_size) break;
@@ -612,7 +613,7 @@ static bool write_video_mpeg2(int fd, const uint8_t *data, int size,
     iov[ic].iov_base=PesHeader; iov[ic++].iov_len=0;
 
     if(extra&&extra_size>0&&g_mpeg2_must_send_header){
-        for(int pos=0;pos<=size-4;pos++){
+        for(int pos=0;pos+4<=size;pos++){
             if(data[pos]==0&&data[pos+1]==0&&data[pos+2]==1&&data[pos+3]==0xB8){
                 g_mpeg2_must_send_header=false;
                 iov[ic].iov_base=(void*)data;       iov[ic++].iov_len=pos;
@@ -1278,7 +1279,8 @@ static void process_packet(AVPacket *pkt)
 
     if(G.recording&&G.record_ctx){
         pthread_mutex_lock(&G.record_mutex);
-        if(G.recording&&G.record_ctx)
+        if(G.recording&&G.record_ctx&&G.fmt_ctx&&
+           (unsigned)pkt->stream_index<G.fmt_ctx->nb_streams)
             for(unsigned oi=0;oi<G.record_ctx->nb_streams;oi++)
                 if(G.record_ctx->streams[oi]->codecpar->codec_id==
                    G.fmt_ctx->streams[pkt->stream_index]->codecpar->codec_id){
