@@ -411,7 +411,8 @@ static void h264_prepare_codec_data(const uint8_t *extra, int extra_size)
     }
     if(g_h264.codecData) free(g_h264.codecData);
     g_h264.codecData=(uint8_t*)malloc(tmp_len);
-    if(g_h264.codecData){ memcpy(g_h264.codecData,tmp,tmp_len); g_h264.codecDataLen=tmp_len; }
+    g_h264.codecDataLen=tmp_len;
+    if(g_h264.codecData) memcpy(g_h264.codecData,tmp,tmp_len);
     else g_h264.codecDataLen=0;
 }
 
@@ -420,17 +421,15 @@ static bool write_video_h264(int fd, const uint8_t *data, int size,
 {
     if(fd<0||!data||size<=0) return false;
     static const uint8_t sc[]={0,0,0,1};
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE];
 
     int32_t fake_sc = (0 << 8) | 0x31;
 
     bool is_annexb=(size>3)&&(data[0]==0&&data[1]==0&&data[2]==0&&data[3]==1);
 
-    if(!g_h264.codecData && extra) h264_prepare_codec_data(extra,extra_size);
-
     if(is_annexb) {
         if(!g_h264.sps_pps_in_stream) {
-            for(int i=0;i<(int)size-5;i++) {
+            for(int i=0;i<(int)size-5&&i<64;i++) {
                 if(data[i]==0&&data[i+1]==0&&data[i+2]==0&&data[i+3]==1&&
                    (data[i+4]==0x67||data[i+4]==0x68)) {
                     g_h264.sps_pps_in_stream=true; break;
@@ -463,7 +462,7 @@ static bool write_video_h264(int fd, const uint8_t *data, int size,
         uint32_t nal=0;
         for(uint32_t i=0;i<g_h264.nalLengthBytes;i++) nal=(nal<<8)|data[pos+i];
         pos+=g_h264.nalLengthBytes;
-        if(nal==0 || pos+nal>(uint32_t)size) break;
+        if(pos+nal>(uint32_t)size) break;
         iov[ic].iov_base=(void*)sc;      iov[ic++].iov_len=4;
         iov[ic].iov_base=(void*)(data+pos);iov[ic++].iov_len=nal;
         pos+=nal;
@@ -547,7 +546,6 @@ static void h265_prepare_codec_data(const uint8_t *extra, int extra_size)
     for(int a=0;a<num_arrays&&pos<extra_size;a++){
         if(pos+3>extra_size) break;
         pos++;
-        if(pos+2>extra_size) break;
         int num_nalus=(extra[pos]<<8)|extra[pos+1]; pos+=2;
         for(int n=0;n<num_nalus&&pos<extra_size;n++){
             if(pos+2>extra_size) break;
@@ -561,7 +559,8 @@ static void h265_prepare_codec_data(const uint8_t *extra, int extra_size)
     }
     if(g_h265.codecData) free(g_h265.codecData);
     g_h265.codecData=(uint8_t*)malloc(tmp_len);
-    if(g_h265.codecData){ memcpy(g_h265.codecData,tmp,tmp_len); g_h265.codecDataLen=tmp_len; }
+    g_h265.codecDataLen=tmp_len;
+    if(g_h265.codecData) memcpy(g_h265.codecData,tmp,tmp_len);
     else g_h265.codecDataLen=0;
 }
 
@@ -570,7 +569,7 @@ static bool write_video_h265(int fd, const uint8_t *data, int size,
 {
     if(fd<0||!data||size<=0) return false;
     static uint8_t sc_buf[]={0,0,0,1};
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE];
     int32_t fake_sc=(0<<8)|0x31;
 
     if(!g_h265.codecData && extra) h265_prepare_codec_data(extra,extra_size);
@@ -613,7 +612,7 @@ static bool write_video_mpeg2(int fd, const uint8_t *data, int size,
     iov[ic].iov_base=PesHeader; iov[ic++].iov_len=0;
 
     if(extra&&extra_size>0&&g_mpeg2_must_send_header){
-        for(int pos=0;pos+4<=size;pos++){
+        for(int pos=0;pos<=size-4;pos++){
             if(data[pos]==0&&data[pos+1]==0&&data[pos+2]==1&&data[pos+3]==0xB8){
                 g_mpeg2_must_send_header=false;
                 iov[ic].iov_base=(void*)data;       iov[ic++].iov_len=pos;
@@ -760,7 +759,7 @@ static bool write_video_vp(int fd, const uint8_t *data, int size,
                             uint64_t pts, bool is_vp6, bool is_vp9)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 64];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 32];
 
     uint64_t use_pts = pts;
 
@@ -897,10 +896,87 @@ static bool write_video_packet(int fd, AVCodecID cid,
     }
 }
 
+/* ---- DTS core frame padding ------------------------------------------
+ * Drivers of several chipsets (Broadcom: Vu+, GigaBlue 4K; HiSilicon: SF8008)
+ * only accept DTS core frames whose size is a multiple of four bytes. DVD
+ * style frames of 2013 bytes give silence or noise. A frame can be padded
+ * with zero bytes and FSIZE raised; the decoded audio stays identical.
+ * dts_core_aligned_size()/dts_core_align() are taken from ext3 (OpenViX
+ * enigma2, output/writer/mipsel/dts_frame.h, SPDX: MIT), which in turn
+ * comes from dvbaudiosink of gstreamer1.0-plugin-dvbmediasink as patched
+ * by oe-alliance-core (MIT). Set SFMP_DTS_PAD=0 to switch it off. */
+#define DTS_CORE_MAX_FRAME_SIZE 16384
+static inline size_t dts_core_aligned_size(const uint8_t *input, size_t size)
+{
+    size_t frame_size, samples, padded;
+    if (!input || size < 16 || !(size & 3)) return 0;
+    if (input[0] != 0x7f || input[1] != 0xfe || input[2] != 0x80 || input[3] != 0x01) return 0;
+    if (input[4] & 0x02) return 0; /* CPF: header CRC would no longer match */
+    samples = ((((size_t)input[4] & 0x01) << 6 | input[5] >> 2) + 1) * 32;
+    frame_size = (((size_t)input[5] & 0x03) << 12 | (size_t)input[6] << 4 | input[7] >> 4) + 1;
+    if (frame_size != size) return 0;
+    padded = (size + 3) & ~(size_t)3;
+    if (padded > DTS_CORE_MAX_FRAME_SIZE || padded + 8 > samples * 4) return 0;
+    return padded;
+}
+static inline void dts_core_align(uint8_t *output, size_t padded, const uint8_t *input, size_t size)
+{
+    size_t field = padded - 1;
+    memcpy(output, input, size);
+    memset(output + size, 0, padded - size);
+    output[5] = (uint8_t)((output[5] & 0xfc) | ((field >> 12) & 0x03));
+    output[6] = (uint8_t)(field >> 4);
+    output[7] = (uint8_t)((output[7] & 0x0f) | ((field & 0x0f) << 4));
+    if (input[10] & 0x10) /* EXT_AUDIO: an extension follows the core data */
+    {
+        const unsigned int id = input[10] >> 5; /* 0 XCH, 2 X96 */
+        size_t pos;
+        for (pos = 16; pos + 8 <= size; pos += 4)
+        {
+            const uint32_t sync = (uint32_t)input[pos] << 24 | (uint32_t)input[pos + 1] << 16 |
+                                  (uint32_t)input[pos + 2] << 8 | input[pos + 3];
+            if (id == 2 && sync == UINT32_C(0x1d95f262))
+            {
+                if ((((size_t)input[pos + 4] << 4) | (input[pos + 5] >> 4)) + 1 != size - pos) continue;
+                field = padded - pos - 1;
+                if (field > 0xfff) break;
+                output[pos + 4] = (uint8_t)(field >> 4);
+                output[pos + 5] = (uint8_t)((output[pos + 5] & 0x0f) | ((field & 0x0f) << 4));
+                break;
+            }
+            if (id == 0 && sync == UINT32_C(0x5a5a5a5a))
+            {
+                size_t xch = (((size_t)input[pos + 4] << 2) | (input[pos + 5] >> 6)) + 1;
+                if (xch != size - pos && xch - 1 != size - pos) continue;
+                field = xch - 1 + (padded - size);
+                if (field > 0x3ff) break;
+                output[pos + 4] = (uint8_t)(field >> 2);
+                output[pos + 5] = (uint8_t)((output[pos + 5] & 0x3f) | ((field & 0x03) << 6));
+                break;
+            }
+        }
+    }
+}
+static bool write_audio_dts(int fd, const uint8_t *data, int size, uint64_t pts)
+{
+    static int pad = -1;
+    if(pad<0){ const char *e=getenv("SFMP_DTS_PAD"); pad=!(e&&e[0]=='0'&&e[1]=='\0'); }
+    if(pad && size>0){
+        uint8_t buf[DTS_CORE_MAX_FRAME_SIZE];
+        size_t padded=dts_core_aligned_size(data,(size_t)size);
+        if(padded){
+            dts_core_align(buf,padded,data,(size_t)size);
+            return write_audio_mpeg(fd,buf,(int)padded,pts);
+        }
+    }
+    return write_audio_mpeg(fd,data,size,pts);
+}
+
 static bool write_audio_packet(int fd, AVCodecID cid,
                                 const uint8_t *data, int size, uint64_t pts)
 {
     switch(cid){
+    case AV_CODEC_ID_DTS:       return write_audio_dts(fd,data,size,pts);
     case AV_CODEC_ID_AAC:
     case AV_CODEC_ID_AAC_LATM:  return write_audio_aac(fd,data,size,pts);
     case AV_CODEC_ID_PCM_S16LE:
@@ -936,13 +1012,7 @@ static void ipc_send(const std::string &evt, const std::string &params="")
     std::string m="{\"evt\":\""+evt+"\"";
     if(!params.empty()) m+=","+params;
     m+="}\n";
-    size_t off=0;
-    while(off<m.length()){
-        ssize_t w=write(G.ipc_fd,m.c_str()+off,m.length()-off);
-        if(w<0){ if(errno==EINTR) continue; break; }
-        if(w==0) break;
-        off+=(size_t)w;
-    }
+    write(G.ipc_fd,m.c_str(),m.length());
 }
 static void ipc_send_error(int c,const std::string &m)
 { ipc_send("error",jint("code",c)+","+jstr("msg",m)); }
@@ -950,10 +1020,25 @@ static void ipc_send_error(int c,const std::string &m)
 /* ====================================================================
  * DVB Sink
  * ==================================================================== */
+/* The playback before this one (a zap, a track change) may still be letting
+ * go of the decoder: EBUSY is waited out for a moment instead of failing the
+ * start (ext3 waits up to 8 s; the service gives the player 5 s to connect,
+ * so 3 s here). */
+static int open_retry_busy(const char *path,int flags)
+{
+    int waited=0,fd;
+    for(;;){
+        fd=open(path,flags);
+        if(fd>=0||errno!=EBUSY||waited>=3000000) return fd;
+        usleep(10000);
+        waited+=10000;
+    }
+}
+
 static bool open_dvb_sink()
 {
-    G.dvb_video_fd=open(DVB_VIDEO_DEVICE,O_RDWR|O_NONBLOCK|O_CLOEXEC);
-    G.dvb_audio_fd=open(DVB_AUDIO_DEVICE,O_RDWR|O_NONBLOCK|O_CLOEXEC);
+    G.dvb_video_fd=open_retry_busy(DVB_VIDEO_DEVICE,O_RDWR|O_NONBLOCK|O_CLOEXEC);
+    G.dvb_audio_fd=open_retry_busy(DVB_AUDIO_DEVICE,O_RDWR|O_NONBLOCK|O_CLOEXEC);
 
     if(G.dvb_video_fd<0||G.dvb_audio_fd<0){
         fprintf(stderr,"[player] DVB open failed: %s\n",strerror(errno));
@@ -1279,8 +1364,7 @@ static void process_packet(AVPacket *pkt)
 
     if(G.recording&&G.record_ctx){
         pthread_mutex_lock(&G.record_mutex);
-        if(G.recording&&G.record_ctx&&G.fmt_ctx&&
-           (unsigned)pkt->stream_index<G.fmt_ctx->nb_streams)
+        if(G.recording&&G.record_ctx)
             for(unsigned oi=0;oi<G.record_ctx->nb_streams;oi++)
                 if(G.record_ctx->streams[oi]->codecpar->codec_id==
                    G.fmt_ctx->streams[pkt->stream_index]->codecpar->codec_id){
@@ -1329,9 +1413,9 @@ static void handle_command(const std::string &cmd, const std::string &payload)
         }
     } else if(cmd=="set_audio"){
         int id=(int)json_get_int(payload,"id");
-        if(id<0||!G.fmt_ctx||(unsigned)id>=G.fmt_ctx->nb_streams) return;
         for(size_t i=0;i<G.audio_tracks.size();i++){
             if(G.audio_tracks[i].stream_idx!=id)continue;
+            if(id<0||!G.fmt_ctx||(unsigned)id>=G.fmt_ctx->nb_streams)break;
             if(G.audio_stream_idx>=0)G.fmt_ctx->streams[G.audio_stream_idx]->discard=AVDISCARD_ALL;
             G.audio_stream_idx=id;G.active_audio_track=(int)i;
             G.fmt_ctx->streams[id]->discard=AVDISCARD_DEFAULT;
@@ -1424,7 +1508,7 @@ static void playback_loop()
         pthread_mutex_unlock(&G.seek_mutex);
 
         if(seek_t>=0){
-            if(av_seek_frame(G.fmt_ctx,-1,av_rescale_q(seek_t,{1,1000},{1,AV_TIME_BASE}),
+            if(av_seek_frame(G.fmt_ctx,-1,seek_t*1000,
                              seek_t<G.position_ms?AVSEEK_FLAG_BACKWARD:0)>=0){
                 G.position_ms=seek_t;
                 if(G.dvb_video_fd>=0)ioctl(G.dvb_video_fd,VIDEO_CLEAR_BUFFER);
