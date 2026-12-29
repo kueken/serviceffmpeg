@@ -458,7 +458,7 @@ static bool write_video_h264(int fd, const uint8_t *data, int size,
         iov[ic].iov_base=g_h264.codecData; iov[ic++].iov_len=g_h264.codecDataLen;
     }
     uint32_t pos=0;
-    while(pos+g_h264.nalLengthBytes<=(uint32_t)size && ic+2<64){
+    while(pos+g_h264.nalLengthBytes<=(uint32_t)size && ic+2<=64){
         uint32_t nal=0;
         for(uint32_t i=0;i<g_h264.nalLengthBytes;i++) nal=(nal<<8)|data[pos+i];
         pos+=g_h264.nalLengthBytes;
@@ -585,7 +585,7 @@ static bool write_video_h265(int fd, const uint8_t *data, int size,
     }
     if(!is_annexb&&size>4){
         uint32_t pos=0;
-        while(pos+4<=(uint32_t)size&&ic+2<64){
+        while(pos+4<=(uint32_t)size&&ic+2<=64){
             uint32_t nl=AV_RB32(data+pos); pos+=4;
             if(pos+nl>(uint32_t)size) break;
             iov[ic].iov_base=sc_buf; iov[ic++].iov_len=4;
@@ -641,7 +641,7 @@ static bool write_video_vc1(int fd, const uint8_t *data, int size,
                              uint64_t pts, const uint8_t *extra, int extra_size)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 16];
     struct iovec iov[5]; int ic=0;
     uint32_t PacketLength = 0;
 
@@ -759,7 +759,7 @@ static bool write_video_vp(int fd, const uint8_t *data, int size,
                             uint64_t pts, bool is_vp6, bool is_vp9)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 32];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 64];
 
     uint64_t use_pts = pts;
 
@@ -817,7 +817,7 @@ static bool write_video_generic(int fd, const uint8_t *data, int size,
 static bool write_audio_aac(int fd, const uint8_t *data, int size, uint64_t pts)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
     bool has_adts = (size>1) && (data[0]==0xFF) && ((data[1]&0xF0)==0xF0);
     struct iovec iov[4]; int ic=0;
     iov[ic].iov_base=PesHeader; iov[ic++].iov_len=0;
@@ -964,7 +964,7 @@ static bool write_audio_dts(int fd, const uint8_t *data, int size, uint64_t pts)
     if(pad && size>0){
         uint8_t buf[DTS_CORE_MAX_FRAME_SIZE];
         size_t padded=dts_core_aligned_size(data,(size_t)size);
-        if(padded){
+        if(padded && padded<=sizeof(buf)){
             dts_core_align(buf,padded,data,(size_t)size);
             return write_audio_mpeg(fd,buf,(int)padded,pts);
         }
@@ -1012,7 +1012,13 @@ static void ipc_send(const std::string &evt, const std::string &params="")
     std::string m="{\"evt\":\""+evt+"\"";
     if(!params.empty()) m+=","+params;
     m+="}\n";
-    write(G.ipc_fd,m.c_str(),m.length());
+    size_t off=0;
+    while(off<m.length()){
+        ssize_t r=write(G.ipc_fd,m.c_str()+off,m.length()-off);
+        if(r<0){ if(errno==EINTR) continue; break; }
+        if(r==0) break;
+        off+=(size_t)r;
+    }
 }
 static void ipc_send_error(int c,const std::string &m)
 { ipc_send("error",jint("code",c)+","+jstr("msg",m)); }
@@ -1369,6 +1375,7 @@ static void process_packet(AVPacket *pkt)
                 if(G.record_ctx->streams[oi]->codecpar->codec_id==
                    G.fmt_ctx->streams[pkt->stream_index]->codecpar->codec_id){
                     AVPacket op;
+                    memset(&op,0,sizeof(op));
                     if(av_packet_ref(&op,pkt)<0) break;
                     op.stream_index=oi;
                     av_packet_rescale_ts(&op,
@@ -1453,7 +1460,8 @@ static void handle_command(const std::string &cmd, const std::string &payload)
 static void poll_ipc()
 {
     if(G.ipc_fd<0) return;
-    char buf[4096]; ssize_t n=read(G.ipc_fd,buf,sizeof(buf)-1);
+    char buf[4096]; ssize_t n;
+    do { n=read(G.ipc_fd,buf,sizeof(buf)-1); } while(n<0&&errno==EINTR);
     if(n<=0) return;
     buf[n]=0; G.recv_buf+=buf;
     size_t pos;
@@ -1527,6 +1535,7 @@ static void playback_loop()
         if(ret==AVERROR(EAGAIN)){poll_ipc();usleep(5000);continue;}
         if(ret<0){
             char eb[256];av_strerror(ret,eb,sizeof(eb));
+            av_packet_unref(pkt);
             if(G.is_live){usleep(500000);
                 if(av_seek_frame(G.fmt_ctx,-1,0,AVSEEK_FLAG_BACKWARD)<0){ipc_send_error(4,eb);break;}
                 continue;}
@@ -1595,7 +1604,7 @@ int main(int argc,char *argv[])
     {fd_set r;FD_ZERO(&r);FD_SET(G.ipc_fd,&r);
      struct timeval tv={10,0};select(G.ipc_fd+1,&r,NULL,NULL,&tv);poll_ipc();}
 
-    if(!open_input()){close_dvb_sink();avformat_network_deinit();close(G.ipc_fd);return 1;}
+    if(!open_input()){close_dvb_sink();avformat_network_deinit();if(G.ipc_fd>=0)close(G.ipc_fd);return 1;}
 
     if(G.hw_sink_available){
         if(G.video_stream_idx>=0){
