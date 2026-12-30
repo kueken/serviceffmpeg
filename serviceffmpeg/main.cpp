@@ -686,6 +686,7 @@ static bool write_video_vc1(int fd, const uint8_t *data, int size,
     PesHeader[6] |= 1;
     if(need_fsc)
     {
+        if(iov[0].iov_len + 4 > sizeof(PesHeader)) return false;
         memcpy(PesHeader + iov[0].iov_len, VC1_FRAME_START_CODE, 4);
         iov[0].iov_len += 4;
         for(int i=1; i<ic-1; i++) iov[i]=iov[i+1];
@@ -746,6 +747,7 @@ static bool write_video_wmv(int fd, const uint8_t *data, int size,
     PesHeader[6] |= 1;
     if(need_fsc)
     {
+        if(iov[0].iov_len + 4 > sizeof(PesHeader)) return false;
         memcpy(PesHeader + iov[0].iov_len, VC1_FRAME_START_CODE, 4);
         iov[0].iov_len += 4;
     }
@@ -1176,6 +1178,7 @@ static bool open_input()
     int ret=avformat_open_input(&open_ctx,G.uri.c_str(),NULL,&opts);
     G.fmt_ctx=open_ctx;
     av_dict_free(&opts);
+    if(!G.fmt_ctx){ipc_send_error(1,"open failed");return false;}
     if(ret<0){char eb[256];av_strerror(ret,eb,sizeof(eb));
         ipc_send_error(1,"open failed: "+std::string(eb));
         avformat_close_input(&G.fmt_ctx);G.fmt_ctx=NULL;return false;}
@@ -1381,7 +1384,8 @@ static void process_packet(AVPacket *pkt)
                     av_packet_rescale_ts(&op,
                         G.fmt_ctx->streams[pkt->stream_index]->time_base,
                         G.record_ctx->streams[oi]->time_base);
-                    av_interleaved_write_frame(G.record_ctx,&op);
+                    if(av_interleaved_write_frame(G.record_ctx,&op)<0)
+                        fprintf(stderr,"[player] record write failed\n");
                     av_packet_unref(&op); break;
                 }
         pthread_mutex_unlock(&G.record_mutex);
@@ -1420,9 +1424,9 @@ static void handle_command(const std::string &cmd, const std::string &payload)
         }
     } else if(cmd=="set_audio"){
         int id=(int)json_get_int(payload,"id");
+        if(id<0||!G.fmt_ctx||(unsigned)id>=G.fmt_ctx->nb_streams) return;
         for(size_t i=0;i<G.audio_tracks.size();i++){
             if(G.audio_tracks[i].stream_idx!=id)continue;
-            if(id<0||!G.fmt_ctx||(unsigned)id>=G.fmt_ctx->nb_streams)break;
             if(G.audio_stream_idx>=0)G.fmt_ctx->streams[G.audio_stream_idx]->discard=AVDISCARD_ALL;
             G.audio_stream_idx=id;G.active_audio_track=(int)i;
             G.fmt_ctx->streams[id]->discard=AVDISCARD_DEFAULT;
@@ -1516,8 +1520,9 @@ static void playback_loop()
         pthread_mutex_unlock(&G.seek_mutex);
 
         if(seek_t>=0){
+            int64_t cur_pos=G.position_ms;
             if(av_seek_frame(G.fmt_ctx,-1,seek_t*1000,
-                             seek_t<G.position_ms?AVSEEK_FLAG_BACKWARD:0)>=0){
+                             seek_t<cur_pos?AVSEEK_FLAG_BACKWARD:0)>=0){
                 G.position_ms=seek_t;
                 if(G.dvb_video_fd>=0)ioctl(G.dvb_video_fd,VIDEO_CLEAR_BUFFER);
                 if(G.dvb_audio_fd>=0)ioctl(G.dvb_audio_fd,AUDIO_CLEAR_BUFFER);
@@ -1529,6 +1534,7 @@ static void playback_loop()
 
         if(G.paused){poll_ipc();usleep(20000);continue;}
         poll_ipc();
+        if(!G.fmt_ctx) break;
 
         int ret=av_read_frame(G.fmt_ctx,pkt);
         if(ret==AVERROR_EOF){ipc_send("eof");break;}
@@ -1618,7 +1624,8 @@ int main(int argc,char *argv[])
             ioctl(G.dvb_video_fd, VIDEO_SELECT_SOURCE, (void*)VIDEO_SOURCE_DEMUX);
             G.dvb_video_fd = -1;
         }
-        if(G.audio_stream_idx>=0)
+        if(G.audio_stream_idx>=0&&G.fmt_ctx&&
+           (unsigned)G.audio_stream_idx<G.fmt_ctx->nb_streams)
             configure_dvb_audio_codec(
                 G.fmt_ctx->streams[G.audio_stream_idx]->codecpar->codec_id);
     }
