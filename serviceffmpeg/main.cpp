@@ -421,7 +421,7 @@ static bool write_video_h264(int fd, const uint8_t *data, int size,
 {
     if(fd<0||!data||size<=0) return false;
     static const uint8_t sc[]={0,0,0,1};
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
 
     int32_t fake_sc = (0 << 8) | 0x31;
 
@@ -450,7 +450,7 @@ static bool write_video_h264(int fd, const uint8_t *data, int size,
     if(!g_h264.codecData && extra) h264_prepare_codec_data(extra,extra_size);
     if(!g_h264.codecData) return false;
 
-    struct iovec iov[64]; int ic=0;
+    struct iovec iov[130]; int ic=0;
     iov[ic].iov_base=PesHeader;
     iov[ic++].iov_len=InsertPesHeader(PesHeader,-1,MPEG_VIDEO_PES_START_CODE,pts,0);
     if(g_h264.initialHeader){
@@ -569,7 +569,7 @@ static bool write_video_h265(int fd, const uint8_t *data, int size,
 {
     if(fd<0||!data||size<=0) return false;
     static uint8_t sc_buf[]={0,0,0,1};
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
     int32_t fake_sc=(0<<8)|0x31;
 
     if(!g_h265.codecData && extra) h265_prepare_codec_data(extra,extra_size);
@@ -641,7 +641,7 @@ static bool write_video_vc1(int fd, const uint8_t *data, int size,
                              uint64_t pts, const uint8_t *extra, int extra_size)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 16];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 32];
     struct iovec iov[5]; int ic=0;
     uint32_t PacketLength = 0;
 
@@ -705,7 +705,7 @@ static bool write_video_wmv(int fd, const uint8_t *data, int size,
                              int width, int height)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 32];
     struct iovec iov[5]; int ic=0;
     uint32_t PacketLength = 0;
 
@@ -761,18 +761,17 @@ static bool write_video_vp(int fd, const uint8_t *data, int size,
                             uint64_t pts, bool is_vp6, bool is_vp9)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 64];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 128];
 
     uint64_t use_pts = pts;
 
     uint32_t pes_hdr_len = InsertPesHeader(PesHeader, size,
                                            MPEG_VIDEO_PES_START_CODE, use_pts, 0);
 
-    uint32_t bcmv_len = size + 4 + 6;
-    if(pes_hdr_len + 4 + 6 + 1 > sizeof(PesHeader)) return false;
+    uint32_t bcmv_len = size + 4 + 6 + (is_vp6 ? 1 : 0);
+    if(pes_hdr_len + 4 + 6 + (is_vp6 ? 1 : 0) > sizeof(PesHeader)) return false;
     memcpy(PesHeader + pes_hdr_len, "BCMV", 4);
     pes_hdr_len += 4;
-    if(is_vp6) ++bcmv_len;
 
     PesHeader[pes_hdr_len++] = (bcmv_len >> 24) & 0xFF;
     PesHeader[pes_hdr_len++] = (bcmv_len >> 16) & 0xFF;
@@ -819,7 +818,7 @@ static bool write_video_generic(int fd, const uint8_t *data, int size,
 static bool write_audio_aac(int fd, const uint8_t *data, int size, uint64_t pts)
 {
     if(fd<0||!data||size<=0) return false;
-    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 8];
+    uint8_t PesHeader[PES_MAX_HEADER_SIZE + 16];
     bool has_adts = (size>1) && (data[0]==0xFF) && ((data[1]&0xF0)==0xF0);
     struct iovec iov[4]; int ic=0;
     iov[ic].iov_base=PesHeader; iov[ic++].iov_len=0;
@@ -1178,10 +1177,12 @@ static bool open_input()
     int ret=avformat_open_input(&open_ctx,G.uri.c_str(),NULL,&opts);
     G.fmt_ctx=open_ctx;
     av_dict_free(&opts);
-    if(!G.fmt_ctx){ipc_send_error(1,"open failed");return false;}
-    if(ret<0){char eb[256];av_strerror(ret,eb,sizeof(eb));
+    if(ret<0||!G.fmt_ctx){char eb[256];
+        if(ret<0)av_strerror(ret,eb,sizeof(eb));
+        else snprintf(eb,sizeof(eb),"unknown error");
         ipc_send_error(1,"open failed: "+std::string(eb));
-        avformat_close_input(&G.fmt_ctx);G.fmt_ctx=NULL;return false;}
+        if(G.fmt_ctx)avformat_close_input(&G.fmt_ctx);
+        G.fmt_ctx=NULL;return false;}
 
     ret=avformat_find_stream_info(G.fmt_ctx,NULL);
     if(ret<0){char eb[256];av_strerror(ret,eb,sizeof(eb));
@@ -1324,7 +1325,10 @@ static bool start_recording(const std::string &path)
            s->codecpar->codec_type!=AVMEDIA_TYPE_AUDIO) continue;
         AVStream *os=avformat_new_stream(G.record_ctx,NULL);
         if(!os||!os->codecpar)continue;
-        if(avcodec_parameters_copy(os->codecpar,s->codecpar)<0)continue;
+        if(avcodec_parameters_copy(os->codecpar,s->codecpar)<0){
+            fprintf(stderr,"[player] record: codecpar copy failed\n");
+            continue;
+        }
         os->codecpar->codec_tag=0;os->time_base=s->time_base;
     }
     if(!(G.record_ctx->oformat->flags&AVFMT_NOFILE))
@@ -1332,6 +1336,7 @@ static bool start_recording(const std::string &path)
             avformat_free_context(G.record_ctx);G.record_ctx=NULL;
             pthread_mutex_unlock(&G.record_mutex);return false;}
     if(avformat_write_header(G.record_ctx,NULL)<0){
+        fprintf(stderr,"[player] record: write_header failed\n");
         if(G.record_ctx->pb)avio_closep(&G.record_ctx->pb);
         avformat_free_context(G.record_ctx);
         G.record_ctx=NULL;pthread_mutex_unlock(&G.record_mutex);return false;}
@@ -1371,7 +1376,8 @@ static void process_packet(AVPacket *pkt)
                                pkt->data,pkt->size,pts90);
     }
 
-    if(G.recording&&G.record_ctx){
+    if(G.recording&&G.record_ctx&&G.fmt_ctx&&
+       (unsigned)pkt->stream_index<G.fmt_ctx->nb_streams){
         pthread_mutex_lock(&G.record_mutex);
         if(G.recording&&G.record_ctx)
             for(unsigned oi=0;oi<G.record_ctx->nb_streams;oi++)
@@ -1622,6 +1628,7 @@ int main(int argc,char *argv[])
             ioctl(G.dvb_video_fd, VIDEO_SLOWMOTION, 0);
             ioctl(G.dvb_video_fd, VIDEO_FAST_FORWARD, 0);
             ioctl(G.dvb_video_fd, VIDEO_SELECT_SOURCE, (void*)VIDEO_SOURCE_DEMUX);
+            close(G.dvb_video_fd);
             G.dvb_video_fd = -1;
         }
         if(G.audio_stream_idx>=0&&G.fmt_ctx&&

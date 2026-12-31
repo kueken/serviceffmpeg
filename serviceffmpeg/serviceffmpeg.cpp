@@ -369,6 +369,7 @@ eServiceFfmpeg::~eServiceFfmpeg()
 {
     m_current_sub_track = -1;
     stop();
+    killPlayer();
     m_nownext_timer->stop();
 }
 
@@ -1109,8 +1110,9 @@ RESULT eServiceFfmpeg::getSubtitleList(std::vector<SubtitleTrack> &list)
 RESULT eServiceFfmpeg::stopRecord()
 {
     if (!m_recording) return -1;
+    if (!ipcSend(SFMP_CMD_RECORD_STOP)) return -1;
     m_recording = false;
-    return ipcSend(SFMP_CMD_RECORD_STOP) ? 0 : -1;
+    return 0;
 }
 
 RESULT eServiceFfmpeg::frontendInfo(ePtr<iFrontendInformation> &ptr)
@@ -1253,8 +1255,10 @@ RESULT eServiceFfmpeg::start(bool simulate)
     if (m_record_path.empty()) return -1;
     if (m_recording) return -1;
     eDebug("[serviceffmpeg] recording start: %s", m_record_path.c_str());
+    if (!ipcSend(SFMP_CMD_RECORD_START, json_str("path", m_record_path)))
+        return -1;
     m_recording = true;
-    return ipcSend(SFMP_CMD_RECORD_START, json_str("path", m_record_path)) ? 0 : -1;
+    return 0;
 }
 RESULT eServiceFfmpeg::record(ePtr<iStreamableService> &p) { p=0; return -1; }
 RESULT eServiceFfmpeg::getFilenameExtension(std::string &ext) { ext = "ts"; return 0; }
